@@ -1,0 +1,53 @@
+name: 中華民國排球協會公告監測
+
+on:
+  schedule:
+    # 每 5 分鐘自動執行一次 (GitHub Actions cron)
+    - cron: '*/5 * * * *'
+  workflow_dispatch: # 支援在 GitHub 介面手動點擊「Run workflow」立即執行
+
+permissions:
+  contents: write # 允許 Actions 提交更新後的 history.json 回倉庫
+
+jobs:
+  check-updates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 檢出專案代碼 (Checkout)
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安裝相依套件
+        run: |
+          pip install -r requirements.txt
+
+      - name: 執行公告監控爬蟲
+        env:
+          # 1. Email 通知 (Gmail 應用程式密碼，選用)
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          
+          # 2. Discord Webhook (選用)
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          
+          # 3. Telegram Bot (選用)
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          
+          # 4. LINE Messaging API (選用)
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: |
+          python monitor.py
+
+      - name: 提交更新後的底稿 (Commit & Push)
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/history.json
+          git diff --staged --quiet || (git commit -m "chore: 更新排協公告底稿 [skip ci]" && git push)
