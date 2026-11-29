@@ -1,10 +1,7 @@
 name: 中華民國排球協會公告監測
 
 on:
-  schedule:
-    # 每 5 分鐘自動執行一次 (GitHub Actions cron)
-    - cron: '*/5 * * * *'
-  workflow_dispatch: # 支援在 GitHub 介面手動點擊「Run workflow」立即執行
+  workflow_dispatch: # 由 GAS 每 5 分鐘精準觸發，也支援在 GitHub 介面手動點擊執行
 
 permissions:
   contents: write # 允許 Actions 提交更新後的 history.json 回倉庫
