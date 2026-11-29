@@ -7,8 +7,9 @@ from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from urllib.parse import quote
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
-from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
 
 # ==========================================
 # 監控分類網址與設定（完整 22 個指定頁面）
@@ -49,14 +50,24 @@ CATEGORIES = [
     {"名稱": "學校球隊登錄名單", "網址": "https://www.sportsstream.idv.tw/CTVBA/School/List"}
 ]
 
-PAGES_TO_CHECK = 3
+PAGES_TO_CHECK = 999 # 不限制頁數，自動爬取各分類所有分頁直到末頁
 ITEMS_PER_PAGE = 30
+MAX_WORKERS = 12
 DATA_FILE = os.path.join(os.path.dirname(__file__), "data", "history.json")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 }
+
+def create_session() -> requests.Session:
+    """建立帶有連線池的 Session，加速大量內頁請求"""
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    adapter = HTTPAdapter(pool_connections=MAX_WORKERS + 2, pool_maxsize=MAX_WORKERS + 2)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 def clean_noise(text: str) -> str:
     """清理文字雜訊"""
@@ -65,19 +76,28 @@ def clean_noise(text: str) -> str:
     text = re.sub(r'略過導覽功能|顯示圖片|\d+:\d+\s*\/\s*\d+:\d+:\d+|•\s*\d+\s*\/\s*\d+\s*TW|•\s*開場', '', text)
     return re.sub(r'\s+', ' ', text).strip()
 
-def safe_fetch(url: str, max_retries: int = 3) -> str:
+def safe_fetch(session: requests.Session, url: str, max_retries: int = 3) -> str:
     """安全請求網頁，具備重試機制"""
     for attempt in range(max_retries):
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=15)
+            resp = session.get(url, timeout=15)
             if resp.status_code == 200:
                 resp.encoding = "utf-8"
                 return resp.text
         except Exception as e:
             if attempt == max_retries - 1:
                 print(f"⚠️ 連線失敗 ({url}): {e}")
-        time.sleep(1 + attempt)
+        time.sleep(0.5 * (attempt + 1))
     return ""
+
+def fetch_detail_modified_date(session: requests.Session, url: str) -> tuple:
+    """深入單篇公告頁面抓取「修改日期」"""
+    html = safe_fetch(session, url, max_retries=2)
+    if not html:
+        return url, None
+    match = re.search(r'修改日期[：:]\s*([0-9\/\-\:\s]+)', html, re.I)
+    mod_date = match.group(1).strip() if match else ""
+    return url, mod_date
 
 def parse_page(html: str, page_url: str, category_name: str) -> dict:
     """解析網頁中的公告項目"""
@@ -97,8 +117,8 @@ def parse_page(html: str, page_url: str, category_name: str) -> dict:
 
         title = (re.sub(r'<[^>]+>', '', title_match.group(1)).strip() if title_match else "章程專頁") + attach_str
         title = title.replace(" - 中華民國排球協會", "").strip()
-        date = date_match.group(1).strip() if date_match else ""
-        results[page_url] = {"標題": title, "日期": date}
+        mod_date = date_match.group(1).strip() if date_match else ""
+        results[page_url] = {"標題": title, "日期": mod_date, "修改日期": mod_date}
         return results
 
     # 2. 列表型網頁：提取 <main> 範圍
@@ -160,7 +180,7 @@ def parse_page(html: str, page_url: str, category_name: str) -> dict:
     return results
 
 def send_notifications(diff_results: dict):
-    """發送所有已設定的通知管道 (Email, Discord, Telegram, LINE)"""
+    """發送所有已設定的通知管道 (GAS 中繼, Email, Discord, Telegram, LINE)"""
     now_str = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
     subject = f"【排球協會】異動通知 ({now_str})"
     text_body, html_body = build_notification_content(diff_results)
@@ -199,7 +219,7 @@ def send_notifications(diff_results: dict):
         except Exception as e:
             print(f"❌ Email 發送失敗: {e}")
 
-    # 2. Discord Webhook
+    # 3. Discord Webhook
     discord_url = os.environ.get("DISCORD_WEBHOOK_URL")
     if discord_url:
         try:
@@ -207,9 +227,9 @@ def send_notifications(diff_results: dict):
             for cat, diff in diff_results.items():
                 content_lines.append(f"📁 **分類：【{cat}】**")
                 for item in diff["新增清單"]:
-                    content_lines.append(f"• 🆕 [{item.get('日期') or '無日期'}] [{item['標題']}]({item['網址']})")
+                    content_lines.append(f"• 🆕 [{item.get('修改日期') or item.get('日期') or '無日期'}] [{item['標題']}]({item['網址']})")
                 for item in diff["修改清單"]:
-                    content_lines.append(f"• ✏️ [{item['新標題']}]({item['網址']}) (原: {item['舊標題']})")
+                    content_lines.append(f"• ✏️ [{item['新標題']}]({item['網址']}) (更新時間: {item.get('新修改日期') or '有變動'})")
                 for item in diff["刪除清單"]:
                     content_lines.append(f"• 🗑️ [{item.get('日期') or '無日期'}] {item['標題']}")
                 content_lines.append("")
@@ -220,7 +240,7 @@ def send_notifications(diff_results: dict):
         except Exception as e:
             print(f"❌ Discord 發送失敗: {e}")
 
-    # 3. Telegram Bot
+    # 4. Telegram Bot
     tg_token = os.environ.get("TELEGRAM_BOT_TOKEN")
     tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if tg_token and tg_chat_id:
@@ -232,7 +252,7 @@ def send_notifications(diff_results: dict):
         except Exception as e:
             print(f"❌ Telegram 發送失敗: {e}")
 
-    # 4. LINE Messaging API
+    # 5. LINE Messaging API
     line_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
     line_user_id = os.environ.get("LINE_USER_ID")
     if line_token and line_user_id:
@@ -265,7 +285,7 @@ def build_notification_content(diff_results: dict):
             html += f"<p style='margin: 6px 0; font-weight: bold; color: #2e7d32;'>📢 新增公告 ({len(diff['新增清單'])} 則)：</p><ul style='margin: 4px 0 12px 20px; padding: 0;'>"
             for item in diff["新增清單"]:
                 safe_url = quote(item["網址"], safe=":/")
-                d = item.get("日期") or "無日期"
+                d = item.get("修改日期") or item.get("日期") or "無日期"
                 plain += f"• [{d}] {item['標題']}\n  查看內容：{safe_url}\n"
                 html += f"""<li style="margin-bottom: 8px;">
                     [{d}] <strong>{item['標題']}</strong><br>
@@ -275,16 +295,29 @@ def build_notification_content(diff_results: dict):
             html += "</ul>"
 
         if diff["修改清單"]:
-            plain += f"✏️ 修改公告 ({len(diff['修改清單'])} 則)\n"
-            html += f"<p style='margin: 6px 0; font-weight: bold; color: #f57c00;'>✏️ 修改公告 ({len(diff['修改清單'])} 則)：</p><ul style='margin: 4px 0 12px 20px; padding: 0;'>"
+            plain += f"✏️ 修改/內容更新公告 ({len(diff['修改清單'])} 則)\n"
+            html += f"<p style='margin: 6px 0; font-weight: bold; color: #f57c00;'>✏️ 修改/內容更新公告 ({len(diff['修改清單'])} 則)：</p><ul style='margin: 4px 0 12px 20px; padding: 0;'>"
             for item in diff["修改清單"]:
                 safe_url = quote(item["網址"], safe=":/")
-                plain += f"• 原標題：{item['舊標題']}\n  新標題：{item['新標題']}\n  查看內容：{safe_url}\n"
-                html += f"""<li style="margin-bottom: 8px;">
-                    原標題：{item['舊標題']}<br>
-                    新標題：<strong>{item['新標題']}</strong><br>
-                    👉 <a href="{safe_url}" target="_blank" style="color: #1a73e8; font-weight: bold; text-decoration: underline;">點此查看內容</a>
-                </li>"""
+                time_info_plain = ""
+                time_info_html = ""
+                if item.get("舊修改日期") != item.get("新修改日期") and item.get("新修改日期"):
+                    time_info_plain = f"  內頁修改時間：{item.get('舊修改日期') or '無'} ➔ {item['新修改日期']}\n"
+                    time_info_html = f"<br><span style='color: #d84315; font-size: 13px;'>🕒 內頁修改時間：{item.get('舊修改日期') or '無'} ➔ <strong>{item['新修改日期']}</strong></span>"
+
+                if item["舊標題"] != item["新標題"]:
+                    plain += f"• 原標題：{item['舊標題']}\n  新標題：{item['新標題']}\n{time_info_plain}  查看內容：{safe_url}\n"
+                    html += f"""<li style="margin-bottom: 10px;">
+                        原標題：{item['舊標題']}<br>
+                        新標題：<strong>{item['新標題']}</strong>{time_info_html}<br>
+                        👉 <a href="{safe_url}" target="_blank" style="color: #1a73e8; font-weight: bold; text-decoration: underline;">點此查看內容</a>
+                    </li>"""
+                else:
+                    plain += f"• 標題：{item['新標題']} (內頁已更新)\n{time_info_plain}  查看內容：{safe_url}\n"
+                    html += f"""<li style="margin-bottom: 10px;">
+                        <strong>{item['新標題']}</strong> <span style="background: #fff3e0; color: #e65100; padding: 1px 6px; border-radius: 4px; font-size: 12px;">內頁已更新</span>{time_info_html}<br>
+                        👉 <a href="{safe_url}" target="_blank" style="color: #1a73e8; font-weight: bold; text-decoration: underline;">點此查看內容</a>
+                    </li>"""
             plain += "\n"
             html += "</ul>"
 
@@ -309,9 +342,9 @@ def build_notification_content(diff_results: dict):
     return plain, html
 
 def main():
+    t_start = time.time()
     print(f"=== [{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 開始執行排協公告監測 ===")
     
-    # 載入歷史底稿
     history = {}
     is_first_run = not os.path.exists(DATA_FILE)
     if not is_first_run:
@@ -322,10 +355,13 @@ def main():
             print(f"讀取歷史底稿失敗: {e}，重新初始化。")
             is_first_run = True
 
+    session = create_session()
     current_data = {}
-    diff_results = {}
-    total_diff_count = 0
+    detail_urls_to_fetch = set()
 
+    # ------------------------------------------
+    # 第一階段：爬取 22 個分類列表頁
+    # ------------------------------------------
     for cat in CATEGORIES:
         cat_name = cat["名稱"]
         base_url = cat["網址"]
@@ -341,7 +377,7 @@ def main():
                 else:
                     break
 
-            html = safe_fetch(page_url)
+            html = safe_fetch(session, page_url)
             if not html:
                 continue
 
@@ -349,7 +385,7 @@ def main():
             item_keys = list(page_items.keys())
             item_count = len(item_keys)
 
-            if item_count == 0 and cat_name != "新聞專區":
+            if item_count == 0 and not (cat_name == "新聞專區" and page == 0):
                 break
             if item_count > 0 and item_keys[0] == last_first_url:
                 break
@@ -359,15 +395,49 @@ def main():
             for url, info in page_items.items():
                 if url not in current_data[cat_name]:
                     current_data[cat_name][url] = info
+                    # 收集需要深入內頁抓取修改日期的文章網址 (排除已經抓過的單頁1~7)
+                    if re.search(r'ctvba\.org\.tw/article/\d+/', url) and not re.search(r'/article/[1-7]/', url):
+                        detail_urls_to_fetch.add(url)
 
-            time.sleep(0.1)
+            time.sleep(0.05)
 
+        print(f"✅ 【{cat_name}】列表爬取完成，共 {len(current_data[cat_name])} 篇/項。")
+
+    # ------------------------------------------
+    # 第二階段：並行深入所有公告內頁抓取「修改日期」
+    # ------------------------------------------
+    print(f"🔍 正在並行深入 {len(detail_urls_to_fetch)} 篇公告內頁檢查「修改日期」...")
+    detail_dates = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {executor.submit(fetch_detail_modified_date, session, url): url for url in detail_urls_to_fetch}
+        for future in as_completed(futures):
+            url, mod_date = future.result()
+            detail_dates[url] = mod_date
+
+    # 將抓到的修改日期填入 current_data
+    for cat_name, items in current_data.items():
+        old_cat_data = history.get(cat_name, {})
+        for url, item in items.items():
+            if url in detail_dates:
+                fetched_mod_date = detail_dates[url]
+                if fetched_mod_date is not None:
+                    item["修改日期"] = fetched_mod_date
+                elif url in old_cat_data and "修改日期" in old_cat_data[url]:
+                    # 若本次抓取失敗，沿用舊資料以免誤判
+                    item["修改日期"] = old_cat_data[url]["修改日期"]
+
+    # ------------------------------------------
+    # 第三階段：比對異動（含標題、上傳日期、內頁修改時間）
+    # ------------------------------------------
+    diff_results = {}
+    total_diff_count = 0
+    needs_save_backfill = False
+
+    for cat in CATEGORIES:
+        cat_name = cat["名稱"]
         total_cat_items = len(current_data[cat_name])
-        print(f"✅ 【{cat_name}】爬取完成，共收錄 {total_cat_items} 篇/項。")
-
         old_cat_data = history.get(cat_name)
 
-        # 防呆安全閥：若本次抓取 0 筆但舊底稿有資料，代表網路異常，跳過比對
         if old_cat_data and len(old_cat_data) > 0 and total_cat_items == 0:
             print(f"⚠️ 【{cat_name}】抓取結果異常為 0 篇，啟動安全保護！")
             current_data[cat_name] = old_cat_data
@@ -376,28 +446,50 @@ def main():
         if not old_cat_data:
             continue
 
-        # 比對差異
         new_items = []
         mod_items = []
         del_items = []
 
         for url, item in current_data[cat_name].items():
             if url not in old_cat_data:
-                new_items.append({"網址": url, "標題": item["標題"], "日期": item.get("日期", "")})
-            elif old_cat_data[url]["標題"] != item["標題"] or (item.get("日期") and old_cat_data[url].get("日期") != item.get("日期")):
-                mod_items.append({
+                new_items.append({
                     "網址": url,
-                    "舊標題": old_cat_data[url]["標題"],
-                    "新標題": item["標題"],
-                    "舊日期": old_cat_data[url].get("日期", ""),
-                    "新日期": item.get("日期", "")
+                    "標題": item["標題"],
+                    "日期": item.get("日期", ""),
+                    "修改日期": item.get("修改日期", "")
                 })
+            else:
+                old_item = old_cat_data[url]
+                title_changed = old_item["標題"] != item["標題"]
+                date_changed = bool(item.get("日期") and old_item.get("日期") != item.get("日期"))
+                
+                # 檢查內頁「修改日期」是否變化
+                has_old_mod_date = "修改日期" in old_item
+                new_mod_date = item.get("修改日期", "")
+                old_mod_date = old_item.get("修改日期", "")
+                
+                if not has_old_mod_date and new_mod_date:
+                    # 舊底稿尚未收錄過內頁修改時間 -> 靜默補齊底稿，不發誤報信
+                    needs_save_backfill = True
+                    mod_date_changed = False
+                else:
+                    mod_date_changed = bool(new_mod_date and old_mod_date != new_mod_date)
+
+                if title_changed or date_changed or mod_date_changed:
+                    mod_items.append({
+                        "網址": url,
+                        "舊標題": old_item["標題"],
+                        "新標題": item["標題"],
+                        "舊日期": old_item.get("日期", ""),
+                        "新日期": item.get("日期", ""),
+                        "舊修改日期": old_mod_date,
+                        "新修改日期": new_mod_date
+                    })
 
         for url, old_item in old_cat_data.items():
             if url not in current_data[cat_name]:
                 del_items.append({"網址": url, "標題": old_item["標題"], "日期": old_item.get("日期", "")})
 
-        # 刪除防呆保護 (超過 80% 判定為異常跳過)
         if len(del_items) > 5 and len(del_items) >= len(old_cat_data) * 0.8:
             print(f"⚠️ 【{cat_name}】刪除比例異常偏高 ({len(del_items)}/{len(old_cat_data)})，啟動防呆跳過！")
             current_data[cat_name] = old_cat_data
@@ -411,24 +503,25 @@ def main():
             }
             total_diff_count += (len(new_items) + len(mod_items) + len(del_items))
 
-    # 首次執行建立底稿
+    # 寫入與通知
     if is_first_run:
         os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(current_data, f, ensure_ascii=False, indent=2)
-        print("📌 首次執行建立底稿完成，已建立 history.json，本次不發送通知。")
-        return
-
-    # 若有異動，更新歷史底稿並發送通知
-    if total_diff_count > 0:
-        print(f"🎉 偵測到 {total_diff_count} 項異動！準備發送通知...")
+        print("📌 首次執行建立底稿完成，本次不發送通知。")
+    elif total_diff_count > 0:
+        print(f"🎉 偵測到 {total_diff_count} 項異動（含內頁時間更新）！準備發送通知...")
         with open(DATA_FILE, "w", encoding="utf-8") as f:
             json.dump(current_data, f, ensure_ascii=False, indent=2)
         send_notifications(diff_results)
+    elif needs_save_backfill:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(current_data, f, ensure_ascii=False, indent=2)
+        print("📝 已自動補齊所有公告的「內頁修改時間」至底稿，從下次執行起即開始比對內頁時間！")
     else:
-        print("☕ 全部 22 個頁面檢查完成，無任何新增、修改或刪除。")
+        print("☕ 全部 22 個頁面與 500+ 篇內頁檢查完成，無任何新增、修改或刪除。")
 
-    print("=== 排協公告監測執行完畢 ===")
+    print(f"=== 排協公告監測執行完畢 (總耗時 {time.time() - t_start:.1f} 秒) ===")
 
 if __name__ == "__main__":
     main()
