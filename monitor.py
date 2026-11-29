@@ -165,7 +165,20 @@ def send_notifications(diff_results: dict):
     subject = f"【排球協會】異動通知 ({now_str})"
     text_body, html_body = build_notification_content(diff_results)
 
-    # 1. Email (Gmail SMTP)
+    # 1. Google Apps Script 寄信中繼 (免應用程式密碼)
+    gas_url = os.environ.get("GAS_WEBHOOK_URL")
+    if gas_url:
+        try:
+            payload = {"subject": subject, "text": text_body, "html": html_body}
+            resp = requests.post(gas_url, json=payload, timeout=15)
+            if resp.status_code == 200:
+                print("📧 已透過 GAS 中繼站發送 Email 通知！")
+            else:
+                print(f"⚠️ GAS 寄信回應異常 ({resp.status_code}): {resp.text[:200]}")
+        except Exception as e:
+            print(f"❌ GAS 寄信呼叫失敗: {e}")
+
+    # 2. Email (Gmail SMTP)
     gmail_user = os.environ.get("GMAIL_USER")
     gmail_pass = os.environ.get("GMAIL_APP_PASSWORD")
     notify_email = os.environ.get("NOTIFY_EMAIL", gmail_user)
